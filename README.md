@@ -48,6 +48,13 @@ npx brewtui-bar
 
 **Requirements:** Homebrew, macOS. The Homebrew formula installs the required Node.js runtime dependency.
 
+The official formula uses Homebrew's current `node` runtime and an absolute
+interpreter path, so it works without NVM or shell startup files, including when
+the menu bar app launches from Finder. Node.js 24 and 26 are the validation
+matrix. For npm installations, use a supported Node.js release; `engines.node`
+(`>=22`) and the `node22` build target describe the minimum compatibility level,
+not a requirement to install `node@22`.
+
 ---
 
 ## Features
