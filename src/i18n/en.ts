@@ -393,6 +393,8 @@ const en = {
   cli_brewtuibarNotInstalled: 'BrewTUI-Bar is not installed.',
   cli_brewtuibarMacOnly: '\u2718 BrewTUI-Bar is only available on macOS.',
   cli_brewtuibarDownloadFailed: '\u2718 Failed to download BrewTUI-Bar: {{error}}',
+  cli_brewtuibarUntrustedSignature: 'Could not verify the Developer ID signature for BrewTUI-Bar.',
+  cli_brewtuibarRestoreFailed: 'Could not restore the previous BrewTUI-Bar app. It is still available at {{path}}.',
   cli_brewtuibarAutoFailed: '\u26A0 BrewTUI-Bar auto-launch failed: {{error}}',
   cli_brewtuibarUpdating: 'Updating BrewTUI-Bar from {{installed}} to {{expected}} to match BrewTUI-Bar...',
   cli_brewtuibarVersionMismatch: '\u26A0 BrewTUI-Bar {{installed}} is out of sync with BrewTUI-Bar {{expected}}. Run: brewtui-bar install-menubar --force',

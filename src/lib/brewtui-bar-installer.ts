@@ -1,8 +1,7 @@
-import { rm, access, readFile } from 'node:fs/promises';
+import { rm, access, lstat, mkdtemp, readFile, rename } from 'node:fs/promises';
 import { createWriteStream } from 'node:fs';
-import { createHash, randomUUID } from 'node:crypto';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { basename, dirname, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -13,6 +12,15 @@ const execFileAsync = promisify(execFile);
 const BREWTUIBAR_APP_PATH = '/Applications/BrewTUI-Bar.app';
 const BREWTUIBAR_BUNDLE_ID = 'com.molinesdesigns.brewtuibar';
 const BREWTUIBAR_PROCESS_NAME = 'BrewTUI-Bar';
+// TN3127: pin the Apple-issued Developer ID Application identity and Team ID,
+// so certificate renewals for the same team do not break updates.
+const DEVELOPER_ID_REQUIREMENT = [
+  'anchor apple generic',
+  `identifier "${BREWTUIBAR_BUNDLE_ID}"`,
+  'certificate 1[field.1.2.840.113635.100.6.2.6] exists',
+  'certificate leaf[field.1.2.840.113635.100.6.1.13] exists',
+  'certificate leaf[subject.OU] = "GD6M44DYPQ"',
+].join(' and ');
 const DOWNLOAD_URL = 'https://github.com/MoLinesDesigns/BrewTUI-Bar/releases/latest/download/BrewTUI-Bar.app.zip';
 const MAX_SIZE = 200 * 1024 * 1024; // 200 MB
 
@@ -62,9 +70,8 @@ export async function isBrewTUIBarRunning(): Promise<boolean> {
 }
 
 /// Asks BrewTUI-Bar to quit gracefully (LSUIElement → no dialogs), then falls back
-/// to pkill if it hasn't exited within 3 s. Required before reemplazar el bundle:
-/// `ditto -xk` sobre una app en ejecución deja un bundle viejo con un Info.plist
-/// nuevo, lo cual confunde el monitor de last-action y los watchers FSEvents.
+/// to pkill if it hasn't exited within 3 s. Moving the bundle while its old
+/// process is still running can leave the menu bar and file watchers stale.
 async function quitBrewTUIBar(): Promise<void> {
   if (process.platform !== 'darwin') return;
   try {
@@ -83,31 +90,30 @@ async function quitBrewTUIBar(): Promise<void> {
   }
 }
 
-/// Install BrewTUI-Bar. As of 2.1.0 we no longer gate on Pro: Free users get
-/// the bundle too and see the in-app upgrade prompt when they click the menu
-/// bar icon. The `_isPro` parameter is kept for backwards compatibility with
-/// existing call sites but is ignored.
-export async function installBrewTUIBar(_isPro: boolean, force = false): Promise<void> {
-  // macOS only
-  if (process.platform !== 'darwin') {
-    throw new Error(t('cli_brewtuibarMacOnly'));
+async function verifyDeveloperID(appPath: string): Promise<void> {
+  try {
+    await execFileAsync('/usr/bin/codesign', [
+      '--verify', '--deep', '--strict', '--all-architectures',
+      `-R=${DEVELOPER_ID_REQUIREMENT}`, appPath,
+    ]);
+  } catch (error) {
+    throw new Error(t('cli_brewtuibarUntrustedSignature'), { cause: error });
   }
+}
 
-  // If an app already exists at our install path, verify it's ours before
-  // we touch it. Defends against name collisions with third-party clones.
-  if (await isBrewTUIBarInstalled()) {
-    const id = await installedBundleId();
-    if (id && id !== BREWTUIBAR_BUNDLE_ID) {
-      throw new Error(t('cli_brewtuibarForeignBundle', { id }));
-    }
-    if (!force) {
-      throw new Error(t('cli_brewtuibarAlreadyInstalled'));
-    }
+async function checkInstallDestination(force: boolean): Promise<boolean> {
+  if (!await isBrewTUIBarInstalled()) return false;
+  const id = await installedBundleId();
+  if (id && id !== BREWTUIBAR_BUNDLE_ID) {
+    throw new Error(t('cli_brewtuibarForeignBundle', { id }));
   }
+  if (!force) {
+    throw new Error(t('cli_brewtuibarAlreadyInstalled'));
+  }
+  return true;
+}
 
-  // EP-013: Use unique temp path
-  const TMP_ZIP = join(tmpdir(), 'BrewTUI-Bar-' + randomUUID() + '.zip');
-
+async function downloadVerifiedArchive(zipPath: string): Promise<void> {
   // Download zip (120s timeout for large binary)
   const res = await fetchWithTimeout(DOWNLOAD_URL, {}, 120_000);
   if (!res.ok || !res.body) {
@@ -151,7 +157,7 @@ export async function installBrewTUIBar(_isPro: boolean, force = false): Promise
   }
 
   // Write to tmp file with byte counting
-  const fileStream = createWriteStream(TMP_ZIP);
+  const fileStream = createWriteStream(zipPath);
   const transformedBody = new ReadableStream({
     async start(controller) {
       const bodyReader = (res.body as ReadableStream<Uint8Array>).getReader();
@@ -195,45 +201,69 @@ export async function installBrewTUIBar(_isPro: boolean, force = false): Promise
   }
 
   if (expectedHash) {
-    const fileBuffer = await readFile(TMP_ZIP);
+    const fileBuffer = await readFile(zipPath);
     const actual = createHash('sha256').update(fileBuffer).digest('hex');
     if (actual !== expectedHash) {
-      await rm(TMP_ZIP, { force: true }).catch(() => {});
       throw new Error(t('cli_brewtuibarDownloadFailed', { error: 'SHA-256 mismatch: binary may have been tampered with' }));
     }
   } else {
     // NUEVO-003: Treat missing checksum as fatal — don't install unverified binaries
-    await rm(TMP_ZIP, { force: true }).catch(() => {});
     throw new Error(t('cli_brewtuibarDownloadFailed', { error: 'SHA-256 checksum unavailable — cannot verify download integrity' }));
   }
+}
 
-  // Si BrewTUI-Bar está corriendo, cerrarla antes de tocar el bundle. Sin esto
-  // `ditto -xk` sobreescribe los recursos de un proceso vivo y la app queda
-  // en estado degradado hasta el próximo lanzamiento.
-  const wasRunning = await isBrewTUIBarRunning();
-  if (wasRunning) {
-    await quitBrewTUIBar();
+/// Free and Pro users install the same bundle. Keep the legacy parameter for callers.
+export async function installBrewTUIBar(_isPro: boolean, force = false): Promise<void> {
+  if (process.platform !== 'darwin') {
+    throw new Error(t('cli_brewtuibarMacOnly'));
   }
+  await checkInstallDestination(force);
 
-  // Remove old app if force reinstall
-  if (force && await isBrewTUIBarInstalled()) {
-    await rm(BREWTUIBAR_APP_PATH, { recursive: true, force: true });
-  }
-
-  // Unzip to /Applications
+  // The private staging directory is on the application's volume, so the
+  // verified bundle can be moved into place without copying into a live app.
+  const staging = await mkdtemp(join(dirname(BREWTUIBAR_APP_PATH), '.brewtui-bar-'));
+  const zipPath = join(staging, 'BrewTUI-Bar.app.zip');
+  const extracted = join(staging, 'extracted');
+  const stagedApp = join(extracted, basename(BREWTUIBAR_APP_PATH));
+  const previousApp = join(staging, 'previous.app');
+  let keepBackup = false;
   try {
-    await execFileAsync('ditto', ['-xk', TMP_ZIP, '/Applications/']);
-  } catch (err) {
-    throw new Error(t('cli_brewtuibarDownloadFailed', { error: err instanceof Error ? err.message : String(err) }), { cause: err });
-  } finally {
-    // Clean up tmp zip
-    await rm(TMP_ZIP, { force: true }).catch(() => {});
-  }
+    await downloadVerifiedArchive(zipPath);
+    await execFileAsync('/usr/bin/ditto', ['-xk', zipPath, extracted]);
+    // Reject a symlink at the bundle root. Moving it could change its target.
+    if (!(await lstat(stagedApp)).isDirectory()) {
+      throw new Error(t('cli_brewtuibarUntrustedSignature'));
+    }
+    await verifyDeveloperID(stagedApp);
 
-  // Si estaba corriendo antes de la actualización, relanzarla para que el
-  // usuario vuelva a ver el ícono en la menubar sin pasos manuales.
-  if (wasRunning) {
-    await launchBrewTUIBar();
+    // Check again after the network requests, before stopping or moving anything.
+    const replacing = await checkInstallDestination(force);
+    const wasRunning = await isBrewTUIBarRunning();
+    if (wasRunning) await quitBrewTUIBar();
+
+    let backedUp = false;
+    try {
+      if (replacing) {
+        await rename(BREWTUIBAR_APP_PATH, previousApp);
+        backedUp = true;
+      }
+      await rename(stagedApp, BREWTUIBAR_APP_PATH);
+    } catch (error) {
+      if (backedUp) {
+        try {
+          await rename(previousApp, BREWTUIBAR_APP_PATH);
+        } catch {
+          keepBackup = true;
+          throw new Error(t('cli_brewtuibarRestoreFailed', { path: previousApp }), { cause: error });
+        }
+      }
+      if (replacing && wasRunning) await launchBrewTUIBar().catch(() => {});
+      throw error;
+    }
+
+    if (wasRunning) await launchBrewTUIBar();
+  } finally {
+    if (!keepBackup) await rm(staging, { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -242,8 +272,9 @@ export async function installBrewTUIBar(_isPro: boolean, force = false): Promise
 export async function launchBrewTUIBar(): Promise<void> {
   if (process.platform !== 'darwin') return;
   if (!await isBrewTUIBarInstalled()) return;
+  await verifyDeveloperID(BREWTUIBAR_APP_PATH);
   try {
-    await execFileAsync('open', ['-g', '-a', BREWTUIBAR_APP_PATH]);
+    await execFileAsync('/usr/bin/open', ['-g', '-a', BREWTUIBAR_APP_PATH]);
   } catch {
     // Non-fatal: may already be running, or LaunchServices may need a moment.
   }

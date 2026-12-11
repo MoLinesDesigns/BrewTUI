@@ -392,6 +392,8 @@ const es: Translations = {
   cli_brewtuibarNotInstalled: 'BrewTUI-Bar no est\u00E1 instalado.',
   cli_brewtuibarMacOnly: '\u2718 BrewTUI-Bar solo est\u00E1 disponible en macOS.',
   cli_brewtuibarDownloadFailed: '\u2718 Error al descargar BrewTUI-Bar: {{error}}',
+  cli_brewtuibarUntrustedSignature: 'No se pudo verificar la firma Developer ID de BrewTUI-Bar.',
+  cli_brewtuibarRestoreFailed: 'No se pudo restaurar la versión anterior de BrewTUI-Bar. Sigue disponible en {{path}}.',
   cli_brewtuibarAutoFailed: '\u26A0 No se pudo lanzar BrewTUI-Bar automáticamente: {{error}}',
   cli_brewtuibarUpdating: 'Actualizando BrewTUI-Bar de {{installed}} a {{expected}} para igualar BrewTUI-Bar...',
   cli_brewtuibarVersionMismatch: '\u26A0 BrewTUI-Bar {{installed}} no coincide con BrewTUI-Bar {{expected}}. Ejecuta: brewtui-bar install-menubar --force',

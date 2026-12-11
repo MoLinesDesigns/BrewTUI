@@ -1,7 +1,17 @@
+import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mockAccess = vi.fn();
 const mockRm = vi.fn();
+const mockRename = vi.fn();
+const mockMkdtemp = vi.fn();
+const mockLstat = vi.fn();
+const APP_PATH = '/Applications/BrewTUI-Bar.app';
+const STAGING = '/Applications/.brewtui-bar-test';
+const EXTRACTED = `${STAGING}/extracted`;
+const STAGED_APP = `${EXTRACTED}/BrewTUI-Bar.app`;
+const PREVIOUS_APP = `${STAGING}/previous.app`;
+const CODESIGN = '/usr/bin/codesign';
 const mockReadFile = vi.fn();
 const mockFetch = vi.fn();
 const mockCreateWriteStream = vi.fn();
@@ -12,6 +22,9 @@ vi.mock('node:fs/promises', () => ({
   rm: (...args: unknown[]) => mockRm(...args),
   access: (...args: unknown[]) => mockAccess(...args),
   readFile: (...args: unknown[]) => mockReadFile(...args),
+  rename: (...args: unknown[]) => mockRename(...args),
+  mkdtemp: (...args: unknown[]) => mockMkdtemp(...args),
+  lstat: (...args: unknown[]) => mockLstat(...args),
 }));
 
 vi.mock('node:fs', () => ({
@@ -35,7 +48,7 @@ vi.mock('./fetch-timeout.js', () => ({
 }));
 
 vi.mock('../i18n/index.js', () => ({
-  t: (k: string, vars?: Record<string, unknown>) => vars?.error ? `${k}: ${vars.error}` : k,
+  t: (k: string, vars?: Record<string, unknown>) => vars?.error || vars?.path ? `${k}: ${vars.error ?? vars.path}` : k,
 }));
 
 const ORIGINAL_PLATFORM = process.platform;
@@ -47,6 +60,9 @@ function setPlatform(p: NodeJS.Platform) {
 beforeEach(() => {
   mockAccess.mockReset();
   mockRm.mockReset().mockResolvedValue(undefined);
+  mockRename.mockReset().mockResolvedValue(undefined);
+  mockMkdtemp.mockReset().mockResolvedValue(STAGING);
+  mockLstat.mockReset().mockResolvedValue({ isDirectory: () => true });
   mockReadFile.mockReset();
   mockFetch.mockReset();
   mockCreateWriteStream.mockReset().mockReturnValue({});
@@ -124,30 +140,29 @@ describe('brewtui-bar-installer: installBrewTUIBar gating', () => {
   });
 });
 
-describe('brewtui-bar-installer: integrity (NUEVO-003)', () => {
-  function setupSuccessfulDownload({ checksumOk, hashLine }: { checksumOk: boolean; hashLine?: string } = { checksumOk: false }) {
-    setPlatform('darwin');
-    mockAccess.mockRejectedValue(new Error('ENOENT')); // not installed
-    // First call: download
-    mockFetch.mockImplementation((url: string) => {
-      if (url.endsWith('.sha256')) {
-        if (checksumOk && hashLine !== undefined) {
-          return Promise.resolve({ ok: true, text: async () => hashLine });
-        }
-        return Promise.resolve({ ok: false });
-      }
-      return Promise.resolve({
-        ok: true,
-        body: new ReadableStream({ start(c) { c.close(); } }),
-        headers: { get: () => '0' },
-      });
-    });
-    mockReadFile.mockResolvedValue(Buffer.from('zip-bytes'));
-    mockExecFile.mockResolvedValue('');
-  }
+function setupDownload(hashLine?: string) {
+  setPlatform('darwin');
+  mockAccess.mockRejectedValue(new Error('ENOENT'));
+  mockFetch.mockImplementation(async (url: string) => {
+    if (url.endsWith('.sha256')) {
+      return hashLine === undefined ? { ok: false } : { ok: true, text: async () => hashLine };
+    }
+    return {
+      ok: true,
+      body: new ReadableStream({ start(c) { c.close(); } }),
+      headers: { get: () => '0' },
+    };
+  });
+  mockReadFile.mockResolvedValue(Buffer.from('zip-bytes'));
+}
 
+function setupVerifiedChecksum() {
+  setupDownload(createHash('sha256').update('zip-bytes').digest('hex') + '  BrewTUI-Bar.app.zip');
+}
+
+describe('brewtui-bar-installer: integrity', () => {
   it('refuses to install when the SHA-256 checksum is unavailable', async () => {
-    setupSuccessfulDownload({ checksumOk: false });
+    setupDownload();
     const { installBrewTUIBar } = await import('./brewtui-bar-installer.js');
     await expect(installBrewTUIBar(true, false)).rejects.toThrow(/SHA-256 checksum unavailable/);
     // ditto must not have been invoked
@@ -155,14 +170,15 @@ describe('brewtui-bar-installer: integrity (NUEVO-003)', () => {
   });
 
   it('refuses to install when the SHA-256 hash does not match', async () => {
-    setupSuccessfulDownload({ checksumOk: true, hashLine: 'a'.repeat(64) + '  BrewTUI-Bar.app.zip' });
+    setupDownload('a'.repeat(64) + '  BrewTUI-Bar.app.zip');
     const { installBrewTUIBar } = await import('./brewtui-bar-installer.js');
     await expect(installBrewTUIBar(true, false)).rejects.toThrow(/SHA-256 mismatch/);
     expect(mockExecFile).not.toHaveBeenCalled();
+    expect(mockRm).toHaveBeenCalledWith(STAGING, { recursive: true, force: true });
   });
 
   it('refuses to install when the SHA-256 hash is malformed', async () => {
-    setupSuccessfulDownload({ checksumOk: true, hashLine: 'not-a-hash' });
+    setupDownload('not-a-hash');
     const { installBrewTUIBar } = await import('./brewtui-bar-installer.js');
     await expect(installBrewTUIBar(true, false)).rejects.toThrow(/SHA-256 checksum unavailable/);
   });
@@ -180,108 +196,104 @@ describe('brewtui-bar-installer: integrity (NUEVO-003)', () => {
   });
 });
 
-describe('brewtui-bar-installer: installBrewTUIBar happy path (QA-009)', () => {
-  it('downloads, verifies SHA-256 and unzips to /Applications', async () => {
-    setPlatform('darwin');
-    mockAccess.mockRejectedValue(new Error('ENOENT')); // not installed
-    const fileBuffer = Buffer.from('zip-bytes');
-    const { createHash } = await import('node:crypto');
-    const realHash = createHash('sha256').update(fileBuffer).digest('hex');
-
-    mockFetch.mockImplementation((url: string) => {
-      if (url.endsWith('.sha256')) {
-        return Promise.resolve({ ok: true, text: async () => `${realHash}  BrewTUI-Bar.app.zip` });
-      }
-      return Promise.resolve({
-        ok: true,
-        body: new ReadableStream({ start(c) { c.close(); } }),
-        headers: { get: () => '0' },
-      });
-    });
-    mockReadFile.mockResolvedValue(fileBuffer);
-    mockExecFile.mockResolvedValue('');
-
+describe('brewtui-bar-installer: Developer ID', () => {
+  it('verifies the extracted app before moving it into /Applications', async () => {
+    setupVerifiedChecksum();
     const { installBrewTUIBar } = await import('./brewtui-bar-installer.js');
-    await expect(installBrewTUIBar(true, false)).resolves.toBeUndefined();
+    await installBrewTUIBar(false, false);
 
-    // ditto invoked exactly once with our temp zip → /Applications
-    expect(mockExecFile).toHaveBeenCalled();
-    const dittoCalls = mockExecFile.mock.calls.filter((c) => c[0] === 'ditto');
-    expect(dittoCalls.length).toBeGreaterThan(0);
-    expect(dittoCalls[0][1]).toEqual(expect.arrayContaining(['-xk', '/Applications/']));
+    expect(mockExecFile).toHaveBeenCalledWith('/usr/bin/ditto', ['-xk', `${STAGING}/BrewTUI-Bar.app.zip`, EXTRACTED]);
+    expect(mockExecFile).toHaveBeenCalledWith(CODESIGN, [
+      '--verify', '--deep', '--strict', '--all-architectures',
+      expect.stringMatching(/^-R=anchor apple generic and identifier "com\.molinesdesigns\.brewtuibar".*certificate leaf\[subject\.OU\] = "GD6M44DYPQ"$/),
+      STAGED_APP,
+    ]);
+    const signatureIndex = mockExecFile.mock.calls.findIndex(([cmd]) => cmd === CODESIGN);
+    expect(mockExecFile.mock.invocationCallOrder[signatureIndex]).toBeLessThan(mockRename.mock.invocationCallOrder[0]!);
+    expect(mockRename).toHaveBeenCalledExactlyOnceWith(STAGED_APP, APP_PATH);
+  });
+
+  it('leaves the installed app running when the checksum matches but the signature fails', async () => {
+    setupVerifiedChecksum();
+    mockAccess.mockResolvedValue(undefined);
+    mockExecFile.mockImplementation(async (cmd: string) => {
+      if (cmd === CODESIGN) throw new Error('test-requirement: failed to satisfy code requirement(s)');
+      if (cmd === 'defaults') return 'com.molinesdesigns.brewtuibar';
+      return '';
+    });
+    const { installBrewTUIBar } = await import('./brewtui-bar-installer.js');
+    await expect(installBrewTUIBar(true, true)).rejects.toThrow('cli_brewtuibarUntrustedSignature');
+
+    expect(mockExecFile.mock.calls.map(([cmd]) => cmd)).toEqual(['defaults', '/usr/bin/ditto', CODESIGN]);
+    expect(mockRename).not.toHaveBeenCalled();
+    expect(mockRm).toHaveBeenCalledExactlyOnceWith(STAGING, { recursive: true, force: true });
+  });
+
+  it('does not open a bundle already in /Applications if its signature fails', async () => {
+    setPlatform('darwin');
+    mockAccess.mockResolvedValue(undefined);
+    mockExecFile.mockRejectedValue(new Error('invalid signature'));
+    const { launchBrewTUIBar } = await import('./brewtui-bar-installer.js');
+    await expect(launchBrewTUIBar()).rejects.toThrow('cli_brewtuibarUntrustedSignature');
+    expect(mockExecFile).toHaveBeenCalledExactlyOnceWith(CODESIGN, expect.arrayContaining([APP_PATH]));
+  });
+
+  it('rejects a symlink at the extracted bundle root before moving it', async () => {
+    setupVerifiedChecksum();
+    mockLstat.mockResolvedValue({ isDirectory: () => false });
+    const { installBrewTUIBar } = await import('./brewtui-bar-installer.js');
+    await expect(installBrewTUIBar(true, false)).rejects.toThrow('cli_brewtuibarUntrustedSignature');
+    expect(mockExecFile.mock.calls.map(([cmd]) => cmd)).toEqual(['/usr/bin/ditto']);
+    expect(mockRename).not.toHaveBeenCalled();
   });
 });
 
-describe('brewtui-bar-installer: auto-restart on update', () => {
-  it('quits BrewTUI-Bar before unzip and relaunches it after when it was running', async () => {
-    setPlatform('darwin');
-    // App instalada + force=true para reinstalar en sitio.
+describe('brewtui-bar-installer: replacement', () => {
+  it('verifies the update before quitting and the installed copy before relaunching', async () => {
+    setupVerifiedChecksum();
     mockAccess.mockResolvedValue(undefined);
-    const fileBuffer = Buffer.from('zip-bytes');
-    const { createHash } = await import('node:crypto');
-    const realHash = createHash('sha256').update(fileBuffer).digest('hex');
-    mockFetch.mockImplementation((url: string) => {
-      if (url.endsWith('.sha256')) {
-        return Promise.resolve({ ok: true, text: async () => `${realHash}  BrewTUI-Bar.app.zip` });
-      }
-      return Promise.resolve({
-        ok: true,
-        body: new ReadableStream({ start(c) { c.close(); } }),
-        headers: { get: () => '0' },
-      });
-    });
-    mockReadFile.mockResolvedValue(fileBuffer);
-
-    // pgrep responde con un PID la primera vez (running), luego vacío (ya cerrado).
     let pgrepCalls = 0;
     mockExecFile.mockImplementation(async (cmd: string) => {
-      if (cmd === 'pgrep') {
-        pgrepCalls += 1;
-        return pgrepCalls === 1 ? '12345\n' : '';
-      }
+      if (cmd === 'pgrep') return ++pgrepCalls === 1 ? '12345\n' : '';
       return '';
     });
-
     const { installBrewTUIBar } = await import('./brewtui-bar-installer.js');
     await installBrewTUIBar(true, true);
 
-    const calls = mockExecFile.mock.calls.map((c) => c[0]);
-    // Debe llamar a osascript (graceful quit), ditto (unzip) y open (relanzar).
-    expect(calls).toEqual(expect.arrayContaining(['osascript', 'ditto', 'open']));
-    const osascriptIdx = calls.indexOf('osascript');
-    const dittoIdx = calls.indexOf('ditto');
-    const openIdx = calls.indexOf('open');
-    expect(osascriptIdx).toBeLessThan(dittoIdx);
-    expect(dittoIdx).toBeLessThan(openIdx);
+    const effects = mockExecFile.mock.calls.map(([cmd]) => cmd)
+      .filter((cmd) => cmd !== 'defaults' && cmd !== 'pgrep');
+    expect(effects).toEqual(['/usr/bin/ditto', CODESIGN, 'osascript', CODESIGN, '/usr/bin/open']);
+    expect(mockRename.mock.calls).toEqual([[APP_PATH, PREVIOUS_APP], [STAGED_APP, APP_PATH]]);
+    expect(mockExecFile).toHaveBeenLastCalledWith('/usr/bin/open', ['-g', '-a', APP_PATH]);
+  });
+
+  it('restores the previous app if moving the verified bundle fails', async () => {
+    setupVerifiedChecksum();
+    mockAccess.mockResolvedValue(undefined);
+    mockRename.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('move failed'));
+    const { installBrewTUIBar } = await import('./brewtui-bar-installer.js');
+    await expect(installBrewTUIBar(true, true)).rejects.toThrow('move failed');
+    expect(mockRename.mock.calls).toEqual([[APP_PATH, PREVIOUS_APP], [STAGED_APP, APP_PATH], [PREVIOUS_APP, APP_PATH]]);
+    expect(mockRm).toHaveBeenCalledExactlyOnceWith(STAGING, { recursive: true, force: true });
+  });
+
+  it('keeps the previous bundle on disk if restoring it also fails', async () => {
+    setupVerifiedChecksum();
+    mockAccess.mockResolvedValue(undefined);
+    mockRename.mockResolvedValueOnce(undefined).mockRejectedValue(new Error('move failed'));
+    const { installBrewTUIBar } = await import('./brewtui-bar-installer.js');
+    await expect(installBrewTUIBar(true, true)).rejects.toThrow(`cli_brewtuibarRestoreFailed: ${PREVIOUS_APP}`);
+    expect(mockRm).not.toHaveBeenCalled();
   });
 
   it('does not quit or relaunch when BrewTUI-Bar is not running', async () => {
-    setPlatform('darwin');
-    mockAccess.mockRejectedValue(new Error('ENOENT'));
-    const fileBuffer = Buffer.from('zip-bytes');
-    const { createHash } = await import('node:crypto');
-    const realHash = createHash('sha256').update(fileBuffer).digest('hex');
-    mockFetch.mockImplementation((url: string) => {
-      if (url.endsWith('.sha256')) {
-        return Promise.resolve({ ok: true, text: async () => `${realHash}  BrewTUI-Bar.app.zip` });
-      }
-      return Promise.resolve({
-        ok: true,
-        body: new ReadableStream({ start(c) { c.close(); } }),
-        headers: { get: () => '0' },
-      });
-    });
-    mockReadFile.mockResolvedValue(fileBuffer);
-    // pgrep siempre devuelve stdout vacío → "no running".
-    mockExecFile.mockResolvedValue('');
-
+    setupVerifiedChecksum();
     const { installBrewTUIBar } = await import('./brewtui-bar-installer.js');
     await installBrewTUIBar(true, false);
 
-    const calls = mockExecFile.mock.calls.map((c) => c[0]);
+    const calls = mockExecFile.mock.calls.map(([cmd]) => cmd);
     expect(calls).not.toContain('osascript');
-    expect(calls).not.toContain('open');
-    expect(calls).toContain('ditto');
+    expect(calls).not.toContain('/usr/bin/open');
   });
 });
 
